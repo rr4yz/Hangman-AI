@@ -1,93 +1,25 @@
-
-"""
-HANGMAN GAME - Python + MySQL
-CBSE Class 12 Computer Science Project
-
-Requirements:
-    pip install mysql-connector-python
-    MySQL Server running on your computer
-
-The database and tables are created automatically on first run.
-"""
-
-import time
 import json
-from google import genai
-
-GEMINI_API_KEY = "AQ.Ab8RN6LzU5hH8HxoXZQo4SZSmI73EHvgk5Zz4PesvEZqMAdCRg"
-
 import random
-import mysql.connector
-from mysql.connector import Error
+import streamlit as st
+from google import genai
+import psycopg2
+from psycopg2 import Error
 
-# ---------------- CONFIGURATION ----------------
-MYSQL_HOST = "localhost"
-MYSQL_USER = "root"
-MYSQL_PASSWORD = "root"   # <-- change this
-DB_NAME = "hangman_db"
-MAX_WRONG = 6                      # lives per game
+# ---------------- PAGE CONFIG ----------------
+st.set_page_config(page_title="AI Hangman", page_icon="🎮", layout="centered")
 
-# ASCII art: one picture for each number of wrong guesses (0 to 6)
+MAX_WRONG = 6
+
 STAGES = [
-    """
-      +---+
-      |   |
-          |
-          |
-          |
-          |
-    =========""",
-    """
-      +---+
-      |   |
-      O   |
-          |
-          |
-          |
-    =========""",
-    """
-      +---+
-      |   |
-      O   |
-      |   |
-          |
-          |
-    =========""",
-    """
-      +---+
-      |   |
-      O   |
-     /|   |
-          |
-          |
-    =========""",
-    """
-      +---+
-      |   |
-      O   |
-     /|\\  |
-          |
-          |
-    =========""",
-    """
-      +---+
-      |   |
-      O   |
-     /|\\  |
-     /    |
-          |
-    =========""",
-    """
-      +---+
-      |   |
-      O   |
-     /|\\  |
-     / \\  |
-          |
-    =========""",
+    "  +---+\n  |   |\n      |\n      |\n      |\n      |\n=========",
+    "  +---+\n  |   |\n  O   |\n      |\n      |\n      |\n=========",
+    "  +---+\n  |   |\n  O   |\n  |   |\n      |\n      |\n=========",
+    "  +---+\n  |   |\n  O   |\n /|   |\n      |\n      |\n=========",
+    "  +---+\n  |   |\n  O   |\n /|\\  |\n      |\n      |\n=========",
+    "  +---+\n  |   |\n  O   |\n /|\\  |\n /    |\n      |\n=========",
+    "  +---+\n  |   |\n  O   |\n /|\\  |\n / \\  |\n      |\n=========",
 ]
 
-# Words added to the database the first time the program runs
 STARTER_WORDS = [
     ("python", "Animals", "A big snake (and a programming language)"),
     ("elephant", "Animals", "Largest land animal"),
@@ -112,137 +44,110 @@ STARTER_WORDS = [
 ]
 
 
-# ---------------- DATABASE FUNCTIONS ----------------
-def setup_database():
-    """Create the database, tables and starter words if they don't exist."""
-    con = mysql.connector.connect(
-        host=MYSQL_HOST, user=MYSQL_USER, password=MYSQL_PASSWORD
-    )
-    cur = con.cursor()
-    cur.execute(f"CREATE DATABASE IF NOT EXISTS {DB_NAME}")
-    cur.execute(f"USE {DB_NAME}")
+# ---------------- DATABASE CONNECTION ----------------
+def get_connection():
+    """Connects securely to Neon PostgreSQL using Streamlit Secrets."""
+    return psycopg2.connect(st.secrets["DATABASE_URL"], connect_timeout=10)
 
+
+@st.cache_resource
+def init_database():
+    """Creates tables and starter words once on startup."""
+    con = get_connection()
+    cur = con.cursor()
     cur.execute("""
         CREATE TABLE IF NOT EXISTS words (
-            word_id  INT AUTO_INCREMENT PRIMARY KEY,
-            word     VARCHAR(500) NOT NULL UNIQUE,
+            word_id  SERIAL PRIMARY KEY,
+            word     VARCHAR(255) NOT NULL UNIQUE,
             category VARCHAR(50) NOT NULL,
             hint     VARCHAR(500)
         )""")
-
     cur.execute("""
         CREATE TABLE IF NOT EXISTS players (
-            player_id    INT AUTO_INCREMENT PRIMARY KEY,
+            player_id    SERIAL PRIMARY KEY,
             name         VARCHAR(20) NOT NULL UNIQUE,
             games_played INT DEFAULT 0,
             wins         INT DEFAULT 0,
             total_score  INT DEFAULT 0
         )""")
-
     cur.execute("""
         CREATE TABLE IF NOT EXISTS game_history (
-            game_id       INT AUTO_INCREMENT PRIMARY KEY,
-            player_id     INT NOT NULL,
-            word_id       INT NOT NULL,
+            game_id       SERIAL PRIMARY KEY,
+            player_id     INT NOT NULL REFERENCES players(player_id),
+            word_id       INT NOT NULL REFERENCES words(word_id),
             result        VARCHAR(4) NOT NULL,
             wrong_guesses INT NOT NULL,
             score         INT NOT NULL,
-            played_on     DATETIME DEFAULT CURRENT_TIMESTAMP,
-            FOREIGN KEY (player_id) REFERENCES players(player_id),
-            FOREIGN KEY (word_id)   REFERENCES words(word_id)
+            played_on     TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )""")
-
-    # Add starter words only if the words table is empty
     cur.execute("SELECT COUNT(*) FROM words")
     if cur.fetchone()[0] == 0:
         cur.executemany(
-            "INSERT INTO words (word, category, hint) VALUES (%s, %s, %s)",
+            "INSERT INTO words (word, category, hint) VALUES (%s, %s, %s) ON CONFLICT (word) DO NOTHING",
             STARTER_WORDS,
         )
     con.commit()
     cur.close()
     con.close()
+    return True
 
 
-def get_connection():
-    """Return a connection to the hangman database."""
-    return mysql.connector.connect(
-        host=MYSQL_HOST,
-        user=MYSQL_USER,
-        password=MYSQL_PASSWORD,
-        database=DB_NAME,
-    )
-
-
-def get_or_create_player(con, name):
-    """Return (player_id, name). Creates the player if the name is new."""
+# ---------------- DATABASE HELPERS ----------------
+def get_or_create_player(name):
+    con = get_connection()
     cur = con.cursor()
-    cur.execute("SELECT player_id FROM players WHERE name = %s", (name,))
+    cur.execute("SELECT player_id FROM players WHERE LOWER(name) = LOWER(%s)", (name,))
     row = cur.fetchone()
     if row:
-        print(f"\nWelcome back, {name}!")
         player_id = row[0]
     else:
-        cur.execute("INSERT INTO players (name) VALUES (%s)", (name,))
+        cur.execute("INSERT INTO players (name) VALUES (%s) RETURNING player_id", (name,))
+        player_id = cur.fetchone()[0]
         con.commit()
-        player_id = cur.lastrowid
-        print(f"\nNew player created. Welcome, {name}!")
     cur.close()
+    con.close()
     return player_id
 
 
-def get_categories(con):
+def get_categories():
+    con = get_connection()
     cur = con.cursor()
     cur.execute("SELECT DISTINCT category FROM words ORDER BY category")
     cats = [r[0] for r in cur.fetchall()]
     cur.close()
+    con.close()
     return cats
 
 
-def get_random_word(con, category=None):
-    """Return (word_id, word, hint) for a random word, or None if no words."""
+def get_random_word(category=None):
+    con = get_connection()
     cur = con.cursor()
     if category:
         cur.execute(
-            "SELECT word_id, word, hint FROM words "
-            "WHERE category = %s ORDER BY RAND() LIMIT 1",
+            "SELECT word_id, word, hint FROM words WHERE category = %s ORDER BY RANDOM() LIMIT 1",
             (category,),
         )
     else:
-        cur.execute("SELECT word_id, word, hint FROM words ORDER BY RAND() LIMIT 1")
+        cur.execute("SELECT word_id, word, hint FROM words ORDER BY RANDOM() LIMIT 1")
     row = cur.fetchone()
     cur.close()
+    con.close()
     return row
 
 
-def save_result(con, player_id, word_id, result, wrong, score):
-    """Record the game in game_history and update the player's totals."""
-    cur = con.cursor()
-    cur.execute(
-        "INSERT INTO game_history (player_id, word_id, result, wrong_guesses, score) "
-        "VALUES (%s, %s, %s, %s, %s)",
-        (player_id, word_id, result, wrong, score),
-    )
-    win_add = 1 if result == "WIN" else 0
-    cur.execute(
-        "UPDATE players SET games_played = games_played + 1, "
-        "wins = wins + %s, total_score = total_score + %s "
-        "WHERE player_id = %s",
-        (win_add, score, player_id),
-    )
-    con.commit()
-    cur.close()
-
-
-
-
-def get_ai_word(con, category):
+def get_ai_word(category):
+    con = get_connection()
     cur = con.cursor()
     cur.execute("SELECT word FROM words WHERE category = %s", (category.title(),))
     existing_words = [r[0] for r in cur.fetchall()]
     cur.close()
+    con.close()
 
-    client = genai.Client(api_key=GEMINI_API_KEY)
+    try:
+        client = genai.Client(api_key=st.secrets["GEMINI_API_KEY"])
+    except Exception:
+        return None
+
     avoid_text = f" Do NOT use any of these words: {', '.join(existing_words)}." if existing_words else ""
     prompt = (
         f"Generate 1 single English word for a Hangman game in the category '{category}'. "
@@ -252,10 +157,7 @@ def get_ai_word(con, category):
         'Return strictly JSON: {"word": "example", "hint": "your clue here"}'
     )
 
-    # Tries multiple models if one is overloaded (503)
-    models_to_try = ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-3.5-flash-lite"]
-
-    for model_name in models_to_try:
+    for model_name in ["gemini-2.5-flash", "gemini-2.5-flash-lite"]:
         try:
             response = client.models.generate_content(
                 model=model_name,
@@ -263,235 +165,225 @@ def get_ai_word(con, category):
                 config={"response_mime_type": "application/json"},
             )
             data = json.loads(response.text)
-            raw_word = "".join(ch for ch in data["word"].lower() if ch.isalpha() or ch == " ")
-            word = " ".join(raw_word.split())[:255]
+            raw_word = "".join(ch for ch in data["word"].lower() if ch.isalpha())
+            word = raw_word[:255]
             hint = data["hint"].strip()[:100]
-            cat_clean = category.strip().title()[:20]
+            cat_clean = category.strip().title()[:50]
 
+            if not word:
+                continue
+
+            con = get_connection()
             cur = con.cursor()
             cur.execute(
-                "INSERT IGNORE INTO words (word, category, hint) VALUES (%s, %s, %s)",
+                "INSERT INTO words (word, category, hint) VALUES (%s, %s, %s) ON CONFLICT (word) DO NOTHING",
                 (word, cat_clean, hint),
             )
             con.commit()
             cur.execute("SELECT word_id, word, hint FROM words WHERE word = %s", (word,))
             row = cur.fetchone()
             cur.close()
+            con.close()
             return row
-        except Exception as e:
-            last_error = e
+        except Exception:
             continue
-
-    print(f"\n[AI busy/offline ({last_error}) — falling back to offline database]")
     return None
 
 
-
-# ---------------- GAME LOGIC ----------------
-def play_game(con, player_id):
-    """Play one round of Hangman."""
-    cats = get_categories(con)
-    print("\nChoose a category:")
-    for i, c in enumerate(cats, 1):
-        print(f"  {i}. {c}")
-    print(f"  {len(cats) + 1}. Surprise Mode ")
-    choice = input("Enter choice number: ").strip()
-    
-    if choice.isdigit() and 1 <= int(choice) <= len(cats):
-        selected_cat = cats[int(choice) - 1]
-    else:
-        selected_cat = random.choice([
-            "Movies", "Space", "History", "Food", "Sports", 
-            "Mythology", "Science", "Animals", "Technology", "Countries"
-        ])
-
-    print(f"\nAsking Gemini AI for a fresh '{selected_cat}' word...")
-    row = get_ai_word(con, selected_cat)
-    
-    # Only falls back to offline DB if your internet or API key fails
-    if row is None:
-        row = get_random_word(con, selected_cat if selected_cat in cats else None)
-
-    if row is None:
-        print("No words available!")
-        return
-    
-
-    word_id, word, hint = row
-    word = word.lower()
-    # ... keep the rest of your while True guessing loop exactly the same ...
-
-
-    guessed = []     # all letters guessed so far
-    wrong = 0
-
-    while True:
-        # Split by spaces so each word renders on its own stacked line
-        lines = []
-        for part in word.split():
-            lines.append(" ".join(ch if ch in guessed else "_" for ch in part))
-        display = "\n        ".join(lines)
-
-        print(STAGES[wrong])
-        print(f"\n  Word: {display}")
-        print(f"  Wrong guesses: {wrong}/{MAX_WRONG}")
-        print(f"  Guessed letters: {' '.join(sorted(guessed)) or '-'}")
-        if wrong >= 3 and hint:
-            print(f"  Hint: {hint}")
-
-        # Win check (ignores spaces automatically!)
-        if all(ch in guessed or ch == " " for ch in word):
-            score = 50 + 10 * (MAX_WRONG - wrong)
-            print(f"\n*** YOU WON! The word was '{word.upper()}'. Score: {score} ***")
-            save_result(con, player_id, word_id, "WIN", wrong, score)
-            return
-
-
-        # Lose check
-        if wrong >= MAX_WRONG:
-            print(f"\n*** GAME OVER! The word was '{word.upper()}'. ***")
-            save_result(con, player_id, word_id, "LOSS", wrong, 0)
-            return
-
-        letter = input("\nGuess a letter: ").strip().lower()
-        if len(letter) != 1 or not letter.isalpha():
-            print("Please enter a single letter.")
-        elif letter in guessed:
-            print("You already guessed that letter.")
-        else:
-            guessed.append(letter)
-            if letter in word:
-                print("Correct!")
-            else:
-                wrong += 1
-                print("Wrong!")
-
-
-# ---------------- MENU FUNCTIONS ----------------
-def show_leaderboard(con):
+def save_result(player_id, word_id, result, wrong, score):
+    con = get_connection()
     cur = con.cursor()
     cur.execute(
-        "SELECT name, wins, games_played, total_score FROM players "
-        "ORDER BY total_score DESC LIMIT 10"
+        "INSERT INTO game_history (player_id, word_id, result, wrong_guesses, score) "
+        "VALUES (%s, %s, %s, %s, %s)",
+        (player_id, word_id, result, wrong, score),
+    )
+    win_add = 1 if result == "WIN" else 0
+    cur.execute(
+        "UPDATE players SET games_played = games_played + 1, "
+        "wins = wins + %s, total_score = total_score + %s WHERE player_id = %s",
+        (win_add, score, player_id),
+    )
+    con.commit()
+    cur.close()
+    con.close()
+
+
+# ---------------- INITIALIZE APP ----------------
+try:
+    init_database()
+except Error as e:
+    st.error(f"Database Connection Error: {e}")
+    st.info("Verify DATABASE_URL in Streamlit Secrets.")
+    st.stop()
+
+st.title("🎮 AI Hangman")
+
+# Player Login
+if "player_id" not in st.session_state:
+    with st.form("login_form"):
+        name_input = st.text_input("Enter your player name (max 20 characters):", max_chars=20)
+        if st.form_submit_button("Start Playing"):
+            clean_name = name_input.strip()
+            if clean_name:
+                st.session_state.player_id = get_or_create_player(clean_name)
+                st.session_state.player_name = clean_name
+                st.rerun()
+            else:
+                st.warning("Please enter a valid name.")
+    st.stop()
+
+st.caption(f"Playing as **{st.session_state.player_name}**")
+
+tab_play, tab_lead, tab_stats, tab_add = st.tabs(["Play", "Leaderboard", "My Stats", "Add Word"])
+
+# ---------------- TAB 1: PLAY GAME ----------------
+with tab_play:
+    cats = get_categories()
+    cat_choice = st.selectbox("Choose Category", ["Surprise Mode (AI)"] + cats)
+
+    if st.button("New Round", type="primary"):
+        selected_cat = (
+            random.choice(["Movies", "Space", "History", "Food", "Sports", "Mythology", "Science"] + cats)
+            if cat_choice == "Surprise Mode (AI)"
+            else cat_choice
+        )
+        with st.spinner(f"Fetching a fresh '{selected_cat}' word..."):
+            row = get_ai_word(selected_cat) or get_random_word(
+                selected_cat if selected_cat in cats else None
+            )
+        if row:
+            st.session_state.game = {
+                "word_id": row[0],
+                "word": row[1].lower(),
+                "hint": row[2],
+                "category": selected_cat,
+                "guessed": [],
+                "wrong": 0,
+                "finished": False,
+            }
+            st.rerun()
+        else:
+            st.error("No words available.")
+
+    if "game" in st.session_state:
+        g = st.session_state.game
+        word = g["word"]
+        guessed = g["guessed"]
+        wrong = g["wrong"]
+
+        col1, col2 = st.columns([1, 2])
+        with col1:
+            st.code(STAGES[wrong])
+        with col2:
+            st.write(f"**Category:** {g['category']}")
+            st.write(f"**Lives Left:** {MAX_WRONG - wrong} / {MAX_WRONG}")
+            display_word = "  ".join(ch.upper() if ch in guessed else "_" for ch in word)
+            st.subheader(display_word)
+        if wrong >= 3 and g["hint"]:
+            st.info(f"💡 **Hint:** {g['hint']}")
+
+        won = all(ch in guessed or ch == " " for ch in word)
+        lost = wrong >= MAX_WRONG
+
+        if won:
+            score = 50 + 10 * (MAX_WRONG - wrong)
+            if not g["finished"]:
+                save_result(st.session_state.player_id, g["word_id"], "WIN", wrong, score)
+                g["finished"] = True
+            st.success(f"🎉 YOU WON! The word was **{word.upper()}**. Score: **+{score}**")
+        elif lost:
+            if not g["finished"]:
+                save_result(st.session_state.player_id, g["word_id"], "LOSS", wrong, 0)
+                g["finished"] = True
+            st.error(f"💀 GAME OVER! The word was **{word.upper()}**.")
+        else:
+            st.write("**Pick a letter:**")
+            alphabet = "abcdefghijklmnopqrstuvwxyz"
+            cols = st.columns(9)
+            for idx, letter in enumerate(alphabet):
+                with cols[idx % 9]:
+                    if st.button(
+                        letter.upper(),
+                        key=f"btn_{letter}",
+                        disabled=(letter in guessed),
+                        use_container_width=True,
+                    ):
+                        g["guessed"].append(letter)
+                        if letter not in word:
+                            g["wrong"] += 1
+                        st.rerun()
+
+# ---------------- TAB 2: LEADERBOARD ----------------
+with tab_lead:
+    con = get_connection()
+    cur = con.cursor()
+    cur.execute(
+        "SELECT name, wins, games_played, total_score "
+        "FROM players ORDER BY total_score DESC LIMIT 10"
     )
     rows = cur.fetchall()
     cur.close()
+    con.close()
+    if rows:
+        st.table([{"Rank": i + 1, "Player": r[0], "Wins": r[1], "Played": r[2], "Score": r[3]} for i, r in enumerate(rows)])
+    else:
+        st.info("No games played yet.")
 
-    print("\n========== TOP 10 LEADERBOARD ==========")
-    print(f"{'Rank':<6}{'Player':<15}{'Wins':<7}{'Played':<9}{'Score':<6}")
-    print("-" * 43)
-    if not rows:
-        print("No players yet.")
-    for i, (name, wins, played, score) in enumerate(rows, 1):
-        print(f"{i:<6}{name:<15}{wins:<7}{played:<9}{score:<6}")
-
-
-def show_my_stats(con, player_id, name):
+# ---------------- TAB 3: MY STATS ----------------
+with tab_stats:
+    con = get_connection()
     cur = con.cursor()
     cur.execute(
         "SELECT games_played, wins, total_score FROM players WHERE player_id = %s",
-        (player_id,),
+        (st.session_state.player_id,),
     )
     played, wins, score = cur.fetchone()
-    print(f"\n----- Stats for {name} -----")
-    print(f"Games played : {played}")
-    print(f"Wins         : {wins}")
-    print(f"Losses       : {played - wins}")
-    print(f"Total score  : {score}")
-    if played > 0:
-        print(f"Win rate     : {wins * 100 / played:.1f}%")
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("Played", played)
+    c2.metric("Wins", wins)
+    c3.metric("Total Score", score)
+    c4.metric("Win Rate", f"{(wins * 100 / played):.1f}%" if played > 0 else "0%")
 
     cur.execute(
         "SELECT w.word, g.result, g.wrong_guesses, g.score, g.played_on "
         "FROM game_history g JOIN words w ON g.word_id = w.word_id "
         "WHERE g.player_id = %s ORDER BY g.played_on DESC LIMIT 5",
-        (player_id,),
+        (st.session_state.player_id,),
     )
-    rows = cur.fetchall()
+    hist = cur.fetchall()
     cur.close()
-    if rows:
-        print("\nLast 5 games:")
-        print(f"{'Word':<14}{'Result':<8}{'Wrong':<7}{'Score':<7}{'Date'}")
-        for word, result, wrong, score, when in rows:
-            print(f"{word:<14}{result:<8}{wrong:<7}{score:<7}{when:%d-%m-%Y %H:%M}")
-
-
-def add_word(con):
-    print("\n--- Add a new word ---")
-    word = " ".join(input("Word (letters and spaces only): ").strip().lower().split())
-    if not word or not all(ch.isalpha() or ch == " " for ch in word) or len(word) > 255:
-        print("Invalid word. Use letters and spaces only.")
-        return
-    category = input("Category (e.g. Animals): ").strip().title()
-    if not category or len(category) > 50:
-        print("Invalid category.")
-        return
-    hint = input("Hint: ").strip()[:500]
-
-    cur = con.cursor()
-    try:
-        cur.execute(
-            "INSERT INTO words (word, category, hint) VALUES (%s, %s, %s)",
-            (word, category, hint),
-        )
-        con.commit()
-        print("Word added successfully!")
-    except Error as e:
-        if e.errno == 1062:   # duplicate entry
-            print("That word already exists.")
-        else:
-            print("Database error:", e)
-    cur.close()
-
-
-
-# ---------------- MAIN PROGRAM ----------------
-def main():
-    try:
-        setup_database()
-        con = get_connection()
-    except Error as e:
-        print("Could not connect to MySQL:", e)
-        print("Check that MySQL is running and the password in the code is correct.")
-        return
-
-    print("=" * 40)
-    print("        WELCOME TO HANGMAN")
-    print("=" * 40)
-
-    name = ""
-    while not name or len(name) > 20:
-        name = input("Enter your player name (max 20 characters): ").strip()
-    player_id = get_or_create_player(con, name)
-
-    while True:
-        print("\n========== MAIN MENU ==========")
-        print("1. Play Hangman")
-        print("2. Leaderboard")
-        print("3. My stats")
-        print("4. Add new words")
-        print("5. Exit")
-        choice = input("Enter your choice (1-5): ").strip()
-
-        try:
-            if choice == "1":
-                play_game(con, player_id)
-            elif choice == "2":
-                show_leaderboard(con)
-            elif choice == "3":
-                show_my_stats(con, player_id, name)
-            elif choice == "4":
-                add_word(con)
-            elif choice == "5":
-                print("\nThanks for playing, goodbye!")
-                break
-            else:
-                print("Invalid choice, try again.")
-        except Error as e:
-            print("Database error:", e)
-
     con.close()
+    if hist:
+        st.write("**Last 5 Games:**")
+        st.table([{"Word": h[0].upper(), "Result": h[1], "Wrong": h[2], "Score": h[3], "Date": h[4].strftime("%d-%m-%Y %H:%M")} for h in hist])
 
-
-if __name__ == "__main__":
-    main()
+# ---------------- TAB 4: ADD WORD ----------------
+with tab_add:
+    with st.form("add_word_form"):
+        new_w = st.text_input("Word (letters and spaces only)")
+        new_c = st.text_input("Category (e.g. Animals)")
+        new_h = st.text_input("Hint")
+        if st.form_submit_button("Save Word"):
+            clean_w = " ".join(new_w.strip().lower().split())
+            clean_c = new_c.strip().title()
+            clean_h = new_h.strip()[:500]
+            if not clean_w or not all(ch.isalpha() or ch == " " for ch in clean_w):
+                st.error("Use letters and spaces only.")
+            elif not clean_c:
+                st.error("Category cannot be empty.")
+            else:
+                con = get_connection()
+                cur = con.cursor()
+                cur.execute(
+                    "INSERT INTO words (word, category, hint) VALUES (%s, %s, %s) ON CONFLICT (word) DO NOTHING RETURNING word_id",
+                    (clean_w, clean_c, clean_h),
+                )
+                inserted = cur.fetchone()
+                con.commit()
+                cur.close()
+                con.close()
+                if inserted:
+                    st.success(f"Added **{clean_w.upper()}** to {clean_c}!")
+                else:
+                    st.warning("That word already exists.")
